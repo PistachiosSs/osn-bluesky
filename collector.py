@@ -1,11 +1,14 @@
 """
-Bluesky collector v2 - robust and resumable.
+Bluesky collector v3 - AI pause debate, month by month, robust and resumable.
 
 What it does, in four phases:
-  1. SEARCH  : every keyword, page by page, inside the time window
-  2. SCREEN  : check the FIRST post of every conversation; keep only on-topic ones
-  3. CRAWL   : walk the full reply tree of every on-topic conversation
-  4. EXPORT  : write posts.csv, edges.csv and run_summary.json
+  1. SEARCH  : every query (search_queries.py), once per month, page by page
+  2. SCREEN  : check the FIRST post of every conversation; keep only relevant ones
+  3. CRAWL   : walk the full reply tree of every kept conversation
+  4. EXPORT  : write posts.csv, edges.csv, conversations.csv and run_summary.json
+
+Every post gets flags from relevance_filter.py (is_pause_relevant, is_hf_incident).
+No post is deleted; non-relevant posts are only flagged.
 
 Why it does not lose work:
   - Everything is saved to a small database file (SQLite) after every page and
@@ -14,13 +17,15 @@ Why it does not lose work:
   - Temporary errors (rate limits, network) are retried with increasing waits.
   - Permanent errors (deleted / blocked posts) are recorded and skipped.
 
-Run:  python collector.py
+Run:       python collector.py
+Test run:  python collector.py --test   (1 page per query per month, no crawling;
+                                         uses its own database and output folder)
 """
 import json
 import logging
 import os
-import re
 import sqlite3
+import sys
 import time
 from datetime import datetime, timezone
 from itertools import zip_longest
@@ -29,42 +34,34 @@ import pandas as pd
 from atproto import Client
 from dotenv import load_dotenv
 
+from relevance_filter import is_hf_incident, is_pause_relevant
+from search_queries import CATEGORIES, MAX_PAGES, TRUSTED_CATEGORIES
+
 # ======================= SETTINGS (change these) =======================
-KEYWORDS = [
-    # embrace / neutral side
-    '"vibe coding"',
-    '"AI generated code"',
-    '"software engineers" AI',
-    '"junior developers" AI',
-    '"replace developers"',
-    '"AI coding" jobs',
-    '"learn to code" AI',
-    # restrict side
-    '"anti-AI" code',
-    '"anti-AI" developers',
-    '"no AI" code',
-    '"AI slop" code',
-    '"pause AI"',
-    '"AI regulation" developers',
-    '"ban AI" code',
-]
-SINCE = "2026-10-01T00:00:00Z"   # start of time window
-UNTIL = "2026-11-01T00:00:00Z"   # end of time window
-MAX_PAGES = 3          # pages per keyword (1 page = up to 100 posts)
-MAX_THREADS = None     # None = crawl ALL on-topic conversations; or a number
+RUN_TAG = "pause"                # name of this collection, part of the file names
+SINCE = "2026-06-01T00:00:00Z"   # start of time window (first day of a month)
+UNTIL = "2026-11-01T00:00:00Z"   # end of time window, exclusive (= up to 31 Oct 2026)
+LANG = "en"                      # search language
+MAX_THREADS = None     # None = crawl ALL kept conversations; or a number
 THREAD_DEPTH = 100     # how many reply levels to follow
 PAUSE = 0.3            # seconds between requests (be polite to the server)
 MAX_RETRIES = 6        # attempts for temporary errors before giving up
+TEST_MONTHS = ["2026-10"]  # months used by the --test run; None = all months
+# Queries, categories and page caps per category live in search_queries.py
 # =======================================================================
 
-# One database per time window, so different windows never mix
-RUN_NAME = f"{SINCE[:10]}_{UNTIL[:10]}"
+TEST = "--test" in sys.argv
+
+# One database per run, so different runs never mix
+RUN_NAME = f"{RUN_TAG}_{SINCE[:10]}_{UNTIL[:10]}"
+if TEST:
+    RUN_NAME += "_test" + ("_" + "_".join(TEST_MONTHS) if TEST_MONTHS else "")
 DB_FILE = f"bluesky_{RUN_NAME}.db"
 OUT_DIR = f"output_{RUN_NAME}"
+SEP = " | "                      # separator for lists inside one cell
 
-# A conversation is on-topic if its first post mentions AI AND software work
-AI_TERMS = re.compile(r"\b(ai|llms?|chatgpt|copilot|claude|cursor|gemini|agentic|vibe.?cod\w*)\b", re.I)
-SW_TERMS = re.compile(r"\b(code|coding|coders?|devs?|developers?|programm\w*|software|engineer\w*)\b", re.I)
+QUERY_CATEGORY = {q: cat for cat, queries in CATEGORIES.items() for q in queries}
+assert len(QUERY_CATEGORY) == sum(map(len, CATEGORIES.values())), "a query is listed twice"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -77,6 +74,48 @@ logging.getLogger("httpx").setLevel(logging.WARNING)   # hide one line per reque
 log = logging.info
 
 
+def month_slices(since, until):
+    """Split the time window into calendar months: [(label, since, until), ...]."""
+    fmt = "%Y-%m-%dT%H:%M:%SZ"
+    start = datetime.strptime(since, fmt).replace(tzinfo=timezone.utc)
+    end = datetime.strptime(until, fmt).replace(tzinfo=timezone.utc)
+    slices = []
+    while start < end:
+        nxt = datetime(start.year + start.month // 12, start.month % 12 + 1, 1, tzinfo=timezone.utc)
+        nxt = min(nxt, end)
+        slices.append((start.strftime("%Y-%m"), start.strftime(fmt), nxt.strftime(fmt)))
+        start = nxt
+    return slices
+
+
+MONTHS = month_slices(SINCE, UNTIL)
+if TEST and TEST_MONTHS:
+    MONTHS = [m for m in MONTHS if m[0] in TEST_MONTHS]
+
+
+def page_cap(category):
+    return 1 if TEST else MAX_PAGES[category]
+
+
+def link_text(record):
+    """Title and description of the link preview (link card), if the post has one."""
+    embed = getattr(record, "embed", None)
+    parts = []
+    for e in (embed, getattr(embed, "media", None)):       # media = link card next to a quote
+        ext = getattr(e, "external", None)
+        if ext is not None:
+            parts += [getattr(ext, "title", "") or "", getattr(ext, "description", "") or ""]
+    return " | ".join(p.strip() for p in parts if p and p.strip())
+
+
+def merge(cell, value):
+    """Add value to a ' | '-separated cell if it is not there yet."""
+    items = [x for x in (cell or "").split(SEP) if x]
+    if value and value not in items:
+        items.append(value)
+    return SEP.join(items)
+
+
 # ----------------------------------------------------------------------
 # Database: the script's memory
 # ----------------------------------------------------------------------
@@ -85,40 +124,49 @@ def open_db():
     db.executescript("""
         CREATE TABLE IF NOT EXISTS posts (
             uri TEXT PRIMARY KEY, author_did TEXT, author_handle TEXT, created_at TEXT,
-            text TEXT, langs TEXT, parent_uri TEXT, root_uri TEXT,
+            text TEXT, link_text TEXT, langs TEXT, parent_uri TEXT, root_uri TEXT,
             replies INTEGER, likes INTEGER, reposts INTEGER, quotes INTEGER,
-            source TEXT, keywords TEXT);
+            source TEXT, search_category TEXT, matched_queries TEXT, search_month TEXT,
+            is_pause_relevant INTEGER, is_hf_incident INTEGER);
         CREATE TABLE IF NOT EXISTS edges (
             reply_uri TEXT PRIMARY KEY, source_did TEXT, target_did TEXT,
             root_uri TEXT, created_at TEXT, is_self INTEGER);
         CREATE TABLE IF NOT EXISTS search_progress (
-            keyword TEXT PRIMARY KEY, cursor TEXT, pages INTEGER, posts INTEGER, done INTEGER);
+            query TEXT, month TEXT, category TEXT, cursor TEXT, pages INTEGER,
+            posts INTEGER, done INTEGER, PRIMARY KEY (query, month));
         CREATE TABLE IF NOT EXISTS conversations (
-            root_uri TEXT PRIMARY KEY, keyword TEXT, on_topic INTEGER,
-            status TEXT, reply_links INTEGER, error TEXT);
+            root_uri TEXT PRIMARY KEY, query TEXT, category TEXT, on_topic INTEGER,
+            screen_reason TEXT, status TEXT, reply_links INTEGER, error TEXT);
     """)
     return db
 
 
-def save_post(db, post, source, keyword=""):
-    """Insert a post, or add the keyword if we already have it."""
-    row = db.execute("SELECT keywords FROM posts WHERE uri = ?", (post.uri,)).fetchone()
+def save_post(db, post, source, query="", category="", month=""):
+    """Insert a post, or add the query / category / month if we already have it."""
+    row = db.execute("SELECT matched_queries, search_category, search_month FROM posts WHERE uri = ?",
+                     (post.uri,)).fetchone()
     if row:
-        if keyword and keyword not in (row[0] or "").split(" | "):
-            merged = " | ".join(k for k in [row[0], keyword] if k)
-            db.execute("UPDATE posts SET keywords = ? WHERE uri = ?", (merged, post.uri))
         if source == "search":  # a search hit is stronger evidence than a thread find
-            db.execute("UPDATE posts SET source = 'search' WHERE uri = ?", (post.uri,))
+            db.execute("""UPDATE posts SET source = 'search', matched_queries = ?,
+                          search_category = ?, search_month = ? WHERE uri = ?""",
+                       (merge(row[0], query), merge(row[1], category), merge(row[2], month), post.uri))
         return
     r = post.record
     reply = getattr(r, "reply", None)
+    text = getattr(r, "text", "") or ""
+    link = link_text(r)
     db.execute(
-        "INSERT INTO posts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        # columns named, so extra columns added later (is_bot_like, bot_detection.py) do not break this
+        "INSERT INTO posts (uri, author_did, author_handle, created_at, text, link_text, langs, "
+        "parent_uri, root_uri, replies, likes, reposts, quotes, source, search_category, "
+        "matched_queries, search_month, is_pause_relevant, is_hf_incident) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (post.uri, post.author.did, post.author.handle, getattr(r, "created_at", ""),
-         getattr(r, "text", ""), ",".join(getattr(r, "langs", None) or []),
+         text, link, ",".join(getattr(r, "langs", None) or []),
          reply.parent.uri if reply else "", reply.root.uri if reply else post.uri,
          post.reply_count or 0, post.like_count or 0, post.repost_count or 0,
-         post.quote_count or 0, source, keyword),
+         post.quote_count or 0, source, category, query, month,
+         int(is_pause_relevant(text, link)), int(is_hf_incident(text, link))),
     )
 
 
@@ -168,90 +216,105 @@ def login(client):
 
 
 # ----------------------------------------------------------------------
-# Phase 1: search
+# Phase 1: search, every query once per month
 # ----------------------------------------------------------------------
+def search_one(client, db, query, category, month, since, until):
+    row = db.execute("SELECT cursor, pages, posts, done FROM search_progress WHERE query = ? AND month = ?",
+                     (query, month)).fetchone()
+    cursor, pages, found, done = row if row else (None, 0, 0, 0)
+    cap = page_cap(category)
+    if done:
+        return pages, found, True
+    while pages < cap:
+        params = {"q": query, "lang": LANG, "since": since, "until": until,
+                  "limit": 100, "sort": "latest"}
+        if cursor:
+            params["cursor"] = cursor
+        try:
+            res = safe_call(client, client.app.bsky.feed.search_posts, params, f"search {query} {month}")
+        except (PermanentError, RuntimeError) as error:
+            log(f"  {month} {query}: stopped on page {pages + 1} ({error})")
+            break
+        pages += 1
+        for post in res.posts:
+            save_post(db, post, "search", query, category, month)
+        found += len(res.posts)
+        cursor = res.cursor
+        finished = not cursor or not res.posts
+        db.execute("INSERT OR REPLACE INTO search_progress VALUES (?,?,?,?,?,?,?)",
+                   (query, month, category, cursor, pages, found, int(finished or pages >= cap)))
+        db.commit()                                             # saved after every page
+        if finished:
+            break
+    db.execute("""INSERT INTO search_progress VALUES (?,?,?,?,?,?,1)
+                  ON CONFLICT (query, month) DO UPDATE SET done = 1""",
+               (query, month, category, cursor, pages, found))
+    db.commit()
+    return pages, found, False
+
+
 def phase_search(client, db):
-    log("PHASE 1: searching keywords")
-    for kw in KEYWORDS:
-        row = db.execute("SELECT cursor, pages, posts, done FROM search_progress WHERE keyword = ?",
-                         (kw,)).fetchone()
-        cursor, pages, found, done = row if row else (None, 0, 0, 0)
-        if done:
-            log(f"  {kw:32} already done ({pages} pages, {found} posts)")
-            continue
-        while pages < MAX_PAGES:
-            params = {"q": kw, "lang": "en", "since": SINCE, "until": UNTIL,
-                      "limit": 100, "sort": "latest"}
-            if cursor:
-                params["cursor"] = cursor
-            try:
-                res = safe_call(client, client.app.bsky.feed.search_posts, params, f"search {kw}")
-            except (PermanentError, RuntimeError) as error:
-                log(f"  {kw}: stopped on page {pages + 1} ({error})")
-                break
-            pages += 1
-            for post in res.posts:
-                save_post(db, post, "search", kw)
-            found += len(res.posts)
-            cursor = res.cursor
-            finished = not cursor or not res.posts
-            db.execute("INSERT OR REPLACE INTO search_progress VALUES (?,?,?,?,?)",
-                       (kw, cursor, pages, found, int(finished or pages >= MAX_PAGES)))
-            db.commit()                                         # saved after every page
-            if finished:
-                break
-        db.execute("UPDATE search_progress SET done = 1 WHERE keyword = ?", (kw,))
-        db.commit()
-        log(f"  {kw:32} pages={pages}  posts={found}")
+    log(f"PHASE 1: searching {len(QUERY_CATEGORY)} queries x {len(MONTHS)} month(s)")
+    for month, since, until in MONTHS:
+        for query, category in QUERY_CATEGORY.items():
+            pages, found, was_done = search_one(client, db, query, category, month, since, until)
+            note = "already done" if was_done else f"pages={pages}"
+            log(f"  {month}  {category}  {query:42} {note:14} posts={found}")
 
 
 # ----------------------------------------------------------------------
 # Phase 2: screen conversations by their first post
 # ----------------------------------------------------------------------
-def is_on_topic(text):
-    return bool(AI_TERMS.search(text or "") and SW_TERMS.search(text or ""))
-
-
 def phase_screen(client, db):
     log("PHASE 2: screening conversations")
-    rows = db.execute("""SELECT root_uri, keywords FROM posts
+    rows = db.execute("""SELECT root_uri, matched_queries, search_category FROM posts
                          WHERE source = 'search' AND (replies > 0 OR parent_uri != '')""").fetchall()
-    for root, keywords in rows:
-        db.execute("INSERT OR IGNORE INTO conversations (root_uri, keyword, status) VALUES (?,?,'pending')",
-                   (root, (keywords or "").split(" | ")[0]))
+    for root, queries, cats in rows:
+        old = db.execute("SELECT category FROM conversations WHERE root_uri = ?", (root,)).fetchone()
+        if old is None:
+            db.execute("INSERT INTO conversations (root_uri, query, category, status) VALUES (?,?,?,'pending')",
+                       (root, (queries or "").split(SEP)[0], cats))
+        else:
+            merged = old[0]
+            for c in (cats or "").split(SEP):
+                merged = merge(merged, c)
+            db.execute("UPDATE conversations SET category = ? WHERE root_uri = ?", (merged, root))
     db.commit()
 
     todo = [r[0] for r in db.execute("SELECT root_uri FROM conversations WHERE on_topic IS NULL")]
-    texts = {}
-    # roots we already have: a search hit always counts as on-topic (it matched our query)
+    first_posts = {}   # root uri -> (text, link text, is a search hit from a trusted category)
     for uri in todo:
-        row = db.execute("SELECT text, source FROM posts WHERE uri = ?", (uri,)).fetchone()
+        row = db.execute("SELECT text, link_text, source, search_category FROM posts WHERE uri = ?",
+                         (uri,)).fetchone()
         if row:
-            texts[uri] = (row[0], row[1] == "search")
-    # roots we don't have: fetch them, 25 at a time
-    missing = [u for u in todo if u not in texts]
+            trusted = row[2] == "search" and bool(set((row[3] or "").split(SEP)) & TRUSTED_CATEGORIES)
+            first_posts[uri] = (row[0], row[1], trusted)
+    # first posts we don't have: fetch them, 25 at a time
+    missing = [u for u in todo if u not in first_posts]
     for i in range(0, len(missing), 25):
         batch = missing[i:i + 25]
         try:
             res = safe_call(client, client.app.bsky.feed.get_posts, {"uris": batch}, "get root posts")
             for post in res.posts:
-                texts[post.uri] = (getattr(post.record, "text", ""), False)
+                first_posts[post.uri] = (getattr(post.record, "text", ""), link_text(post.record), False)
         except (PermanentError, RuntimeError) as error:
             log(f"  could not fetch {len(batch)} root posts ({error})")
 
     for uri in todo:
-        if uri not in texts:                                    # deleted or blocked root
+        if uri not in first_posts:                              # deleted or blocked root
             db.execute("UPDATE conversations SET on_topic = 0, status = 'missing' WHERE root_uri = ?", (uri,))
             continue
-        text, from_search = texts[uri]
-        keep = from_search or is_on_topic(text)
-        db.execute("UPDATE conversations SET on_topic = ?, status = ? WHERE root_uri = ?",
-                   (int(keep), "pending" if keep else "off_topic", uri))
+        text, link, trusted = first_posts[uri]
+        relevant = is_pause_relevant(text, link)
+        keep = trusted or relevant
+        reason = "search hit A/B/D" if trusted else ("relevant first post" if relevant else "")
+        db.execute("UPDATE conversations SET on_topic = ?, screen_reason = ?, status = ? WHERE root_uri = ?",
+                   (int(keep), reason, "pending" if keep else "off_topic", uri))
     db.commit()
 
     counts = dict(db.execute("SELECT status, COUNT(*) FROM conversations GROUP BY status").fetchall())
     log(f"  conversations: {sum(counts.values())} total | "
-        f"on-topic {counts.get('pending', 0) + counts.get('done', 0) + counts.get('failed', 0)} | "
+        f"kept {counts.get('pending', 0) + counts.get('done', 0) + counts.get('failed', 0)} | "
         f"off-topic {counts.get('off_topic', 0)} | root missing {counts.get('missing', 0)}")
 
 
@@ -282,12 +345,12 @@ def crawl_one(client, db, root):
 
 def phase_crawl(client, db):
     log("PHASE 3: crawling conversations")
-    pending = db.execute("SELECT root_uri, keyword FROM conversations WHERE status = 'pending'").fetchall()
-    # take conversations from every keyword in turn, so no keyword dominates
-    by_kw = {}
-    for root, kw in pending:
-        by_kw.setdefault(kw, []).append(root)
-    order = [r for group in zip_longest(*by_kw.values()) for r in group if r]
+    pending = db.execute("SELECT root_uri, query FROM conversations WHERE status = 'pending'").fetchall()
+    # take conversations from every query in turn, so no query dominates
+    by_query = {}
+    for root, query in pending:
+        by_query.setdefault(query, []).append(root)
+    order = [r for group in zip_longest(*by_query.values()) for r in group if r]
 
     already = db.execute("SELECT COUNT(*) FROM conversations WHERE status = 'done'").fetchone()[0]
     if MAX_THREADS is not None:
@@ -311,6 +374,35 @@ def phase_crawl(client, db):
 # ----------------------------------------------------------------------
 # Phase 4: export
 # ----------------------------------------------------------------------
+def counts_of(series):
+    """Count the items of a ' | '-separated column (a post can be in several)."""
+    items = series.fillna("").str.split(SEP, regex=False).explode()
+    return {k: int(v) for k, v in items[items != ""].value_counts().sort_index().items()}
+
+
+def test_report(db, posts):
+    """Per query: posts found and share passing is_pause_relevant (test run only)."""
+    raw = pd.read_sql("SELECT query, category, month, posts FROM search_progress", db)
+    progress = raw.pivot_table(index=["query", "category"], columns="month", values="posts",
+                               aggfunc="sum", fill_value=0)
+    progress["total"] = progress.sum(axis=1)
+    progress = progress.reset_index()
+    order = {q: i for i, q in enumerate(QUERY_CATEGORY)}             # same order as search_queries.py
+    progress = progress.sort_values("query", key=lambda s: s.map(order))
+    hits = posts[posts["source"] == "search"][["matched_queries", "is_pause_relevant"]].copy()
+    hits["query"] = hits["matched_queries"].str.split(SEP, regex=False)
+    share = hits.explode("query").groupby("query")["is_pause_relevant"].mean()
+    progress["share_relevant"] = progress["query"].map(share).fillna(0).round(2)
+    progress.columns.name = None
+    progress.to_csv(f"{OUT_DIR}/test_report.csv", index=False, encoding="utf-8-sig")
+    cats = hits.assign(category=posts.loc[hits.index, "search_category"].str.split(SEP, regex=False))
+    per_cat = cats.explode("category").groupby("category")["is_pause_relevant"].agg(["count", "sum", "mean"])
+    per_cat.columns = ["posts", "relevant", "share_relevant"]
+    per_cat["share_relevant"] = per_cat["share_relevant"].round(2)
+    with pd.option_context("display.max_rows", None, "display.width", 200):
+        log("TEST REPORT\n" + progress.to_string(index=False) + "\n\nPER CATEGORY\n" + per_cat.to_string())
+
+
 def phase_export(db):
     log("PHASE 4: exporting")
     os.makedirs(OUT_DIR, exist_ok=True)
@@ -321,26 +413,49 @@ def phase_export(db):
     edges.to_csv(f"{OUT_DIR}/edges.csv", index=False, encoding="utf-8-sig")
     convs.to_csv(f"{OUT_DIR}/conversations.csv", index=False, encoding="utf-8-sig")
 
+    search = posts[posts["source"] == "search"]
+    thread = posts[posts["source"] == "thread"]
     real = edges[edges["is_self"] == 0]
     sizes = convs.loc[convs["status"] == "done", "reply_links"]
     summary = {
         "finished_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "run_tag": RUN_TAG,
+        "test_run": TEST,
         "time_window": [SINCE, UNTIL],
-        "keywords": KEYWORDS,
-        "settings": {"max_pages": MAX_PAGES, "max_threads": MAX_THREADS, "thread_depth": THREAD_DEPTH},
+        "months": [m[0] for m in MONTHS],
+        "language": LANG,
+        "queries": CATEGORIES,
+        "settings": {"max_pages_per_query_per_month": {c: page_cap(c) for c in CATEGORIES},
+                     "max_threads": MAX_THREADS, "thread_depth": THREAD_DEPTH,
+                     "always_crawl_categories": sorted(TRUSTED_CATEGORIES)},
         "posts_total": len(posts),
-        "posts_from_search": int((posts["source"] == "search").sum()),
-        "posts_from_conversations": int((posts["source"] == "thread").sum()),
-        "conversations": convs["status"].value_counts().to_dict(),
+        "posts_from_search": len(search),
+        "posts_from_conversations": len(thread),
+        "search_posts_per_category": counts_of(search["search_category"]),
+        "search_posts_per_month": counts_of(search["search_month"]),
+        "search_posts_per_query": counts_of(search["matched_queries"]),
+        "pause_relevant_posts": {"total": int(posts["is_pause_relevant"].sum()),
+                                 "from_search": int(search["is_pause_relevant"].sum()),
+                                 "from_conversations": int(thread["is_pause_relevant"].sum())},
+        "pause_relevant_search_posts_per_category": counts_of(search.loc[search["is_pause_relevant"] == 1,
+                                                                         "search_category"]),
+        "filter_input": "post text + link_text (link card title and description)",
+        "hf_incident_posts": int(posts["is_hf_incident"].sum()),
+        "conversations": {k: int(v) for k, v in convs["status"].value_counts().items()},
+        "conversations_crawled": int((convs["status"] == "done").sum()),
+        "conversations_kept_by_reason": counts_of(convs["screen_reason"]),
         "reply_links_total": len(edges),
         "self_replies": int(edges["is_self"].sum()) if len(edges) else 0,
         "reply_links_between_users": len(real),
         "users_in_network": int(pd.concat([real["source_did"], real["target_did"]]).nunique()) if len(real) else 0,
-        "largest_conversation_share": round(sizes.max() / sizes.sum(), 3) if len(sizes) and sizes.sum() else 0,
+        "largest_conversation_share": round(float(sizes.max() / sizes.sum()), 3) if len(sizes) and sizes.sum() else 0,
     }
     with open(f"{OUT_DIR}/run_summary.json", "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=2)
-    log("SUMMARY\n" + json.dumps(summary, indent=2))
+    if TEST:
+        test_report(db, posts)
+    else:
+        log("SUMMARY\n" + json.dumps({k: v for k, v in summary.items() if k != "queries"}, indent=2))
     log(f"Saved to folder {OUT_DIR}/")
 
 
@@ -349,10 +464,12 @@ def main():
     client = Client()
     login(client)
     db = open_db()
+    log(f"Run {RUN_NAME}: database {DB_FILE}, output {OUT_DIR}/" + ("  [TEST RUN]" if TEST else ""))
     try:
         phase_search(client, db)
-        phase_screen(client, db)
-        phase_crawl(client, db)
+        if not TEST:
+            phase_screen(client, db)
+            phase_crawl(client, db)
     except KeyboardInterrupt:
         log("Stopped by you. Progress is saved - run again to continue.")
     finally:

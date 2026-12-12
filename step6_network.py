@@ -3,20 +3,33 @@ Step 6 - build the reply network, find communities and bridge users.
 
 Input : output_.../edges.csv and posts.csv (from collector.py)
 Output: network_summary.txt, network.png, network.gexf (open in Gephi), users.csv
-Run   : python step6_network.py
+Run   : python step6_network.py               (default: all conversations, Hugging Face included)
+        python step6_network.py --exclude-hf  (robustness check: without conversations whose first
+                                               post is a Hugging Face incident post; files get "_without_hf")
 """
+import sys
+
 import matplotlib
 matplotlib.use("Agg")                     # save pictures without opening a window
 import matplotlib.pyplot as plt
 import networkx as nx
 import pandas as pd
 
-DATA = "output_2026-10-01_2026-11-01"     # folder made by collector.py
+DATA = "output_pause_2026-06-01_2026-11-01"   # folder made by collector.py (pilot: output_2026-10-01_2026-11-01)
 SEED = 42                                 # fixed seed = same result every run
+EXCLUDE_HF = "--exclude-hf" in sys.argv   # robustness check only; default keeps Hugging Face
+SUFFIX = "_without_hf" if EXCLUDE_HF else ""
 
 edges = pd.read_csv(f"{DATA}/edges.csv")
 posts = pd.read_csv(f"{DATA}/posts.csv")
 edges = edges[edges["is_self"] == 0]      # people replying to themselves are not interactions
+if EXCLUDE_HF:
+    if "is_hf_incident" not in posts.columns:
+        raise SystemExit("--exclude-hf needs the is_hf_incident column (pause run only)")
+    hf_roots = set(posts.loc[posts["is_hf_incident"] == 1, "uri"])
+    before = edges["root_uri"].nunique()
+    edges = edges[~edges["root_uri"].isin(hf_roots)]
+    print(f"Robustness check: removed {before - edges['root_uri'].nunique()} Hugging Face conversations\n")
 
 # ---------- 1. Build the graph ----------
 # One node per user. One edge per pair of users who replied to each other.
@@ -64,12 +77,12 @@ users = pd.DataFrame({
     "other_communities_reached": [bridge_score(u) for u in G.nodes()],
     "conversations": [int(convs_per_user.get(u, 0)) for u in G.nodes()],
 }).sort_values("betweenness", ascending=False)
-users.to_csv(f"{DATA}/users.csv", index=False, encoding="utf-8-sig")
+users.to_csv(f"{DATA}/users{SUFFIX}.csv", index=False, encoding="utf-8-sig")
 
 # ---------- 4. Summary ----------
 sizes = [len(c) for c in communities]
 lines = [
-    "REPLY NETWORK SUMMARY",
+    "REPLY NETWORK SUMMARY" + (" (WITHOUT Hugging Face conversations)" if EXCLUDE_HF else ""),
     f"Users (nodes):                     {G.number_of_nodes()}",
     f"User pairs who interacted (edges): {G.number_of_edges()}",
     f"Separate groups (components):      {len(components)}",
@@ -89,7 +102,7 @@ lines = [
 ]
 summary = "\n".join(lines)
 print(summary)
-with open(f"{DATA}/network_summary.txt", "w", encoding="utf-8") as f:
+with open(f"{DATA}/network_summary{SUFFIX}.txt", "w", encoding="utf-8") as f:
     f.write(summary)
 
 # ---------- 5. Picture of the largest connected group ----------
@@ -107,9 +120,10 @@ ax.set_title(f"Bluesky reply network - largest connected group\n"
              f"{giant.number_of_nodes()} users, colour = community (Louvain), size = number of contacts",
              fontsize=13)
 ax.axis("off")
-fig.savefig(f"{DATA}/network.png", dpi=200, bbox_inches="tight")
+fig.savefig(f"{DATA}/network{SUFFIX}.png", dpi=200, bbox_inches="tight")
 
 # Full network for Gephi (nicer pictures, interactive exploring)
 nx.set_node_attributes(G, community_of, "community")
-nx.write_gexf(G, f"{DATA}/network.gexf")
-print(f"\nSaved network.png, network.gexf, users.csv and network_summary.txt in {DATA}/")
+nx.write_gexf(G, f"{DATA}/network{SUFFIX}.gexf")
+print(f"\nSaved network{SUFFIX}.png, network{SUFFIX}.gexf, users{SUFFIX}.csv and "
+      f"network_summary{SUFFIX}.txt in {DATA}/")

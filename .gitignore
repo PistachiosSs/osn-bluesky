@@ -5,10 +5,24 @@
 *.csv
 *.xlsx
 *.db
+*.sqlite
+*.sqlite3
 *.json
 *.gexf
-output_*/
+output*/
+data/
 pilot_*/
+coding/
+coding_*/
+handover_export/
+*.zip
+# study-design tables without post data (reference copies; collect_events.py is the source of truth)
+!docs/event_windows.csv
+!docs/queries_F_G.csv
+
+# --- Lists of real accounts: local only (examples in docs/) ---
+manual_bot_accounts.txt
+seed_accounts.txt
 
 # --- Logs ---
 *.log
@@ -29,3 +43,14 @@ CLAUDE_CODE_PROMPT.md
 .idea/
 .DS_Store
 Thumbs.db
+# --- Presentation outputs (contain data) ---
+presentation_data/
+
+# --- Sample findings (contain data) ---
+findings/
+findings.zip
+
+# --- Cleanup folders and training leftovers ---
+checkpoints/
+_to_delete/
+_archive/

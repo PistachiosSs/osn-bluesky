@@ -1,7 +1,17 @@
 atproto==0.0.73
 python-dotenv==1.2.4
 pandas==3.1.0
+numpy==2.5.4
 networkx==3.7
 matplotlib==3.11.2
-scipy==1.18.1      # needed by networkx to draw large graphs (spring_layout)
-openpyxl==3.1.5    # for the Excel hand-labelling sheets (next step)
+scipy==1.18.1          # needed by networkx to draw large graphs (spring_layout)
+openpyxl==3.1.5        # Excel hand-labelling sheets
+scikit-learn==1.9.1    # Cohen's kappa, F1 and confusion matrices (agreement.py, make_sample_findings.py)
+anthropic==2.10.0      # LLM classifier (classify_posts.py, earlier round; not used for the 2026 event data)
+
+# Optional, only for "python make_sample_findings.py label" (local Hugging Face models, large download):
+# torch==2.15.0
+# transformers==5.23.0
+# setfit==1.2.0
+
+# qwen_label.py needs no Python package: it calls a local Ollama server (https://ollama.com, model qwen3:8b).

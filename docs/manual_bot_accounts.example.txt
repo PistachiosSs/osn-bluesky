@@ -1,0 +1,6 @@
+# Example for manual_bot_accounts.txt (copy it to the project root as manual_bot_accounts.txt).
+# The real list is kept local and is git-ignored: calling a real account a bot in public could be wrong.
+# One handle per line, without "@". Lines starting with # are comments.
+# "name" also matches "name.bsky.social".
+example-news-bot.bsky.social
+example-feed-bot
